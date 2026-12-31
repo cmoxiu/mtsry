@@ -1,0 +1,40 @@
+#ifndef HEADER_fd_src_flamenco_runtime_program_vote_fd_vote_state_v3_h
+#define HEADER_fd_src_flamenco_runtime_program_vote_fd_vote_state_v3_h
+
+#include "../../fd_borrowed_account.h"
+#include "../../fd_executor.h"
+#include "../../sysvar/fd_sysvar.h"
+#include "fd_vote_codec.h"
+
+FD_PROTOTYPES_BEGIN
+
+/* https://github.com/anza-xyz/agave/blob/v3.1.1/programs/vote/src/vote_state/handler.rs#L414-L434 */
+int
+fd_vote_state_v3_set_vote_account_state( fd_exec_instr_ctx_t const * ctx,
+                                         fd_borrowed_account_t *     vote_account,
+                                         fd_vote_state_versioned_t * versioned );
+
+/* https://github.com/anza-xyz/agave/blob/v2.0.1/sdk/program/src/vote/state/mod.rs#L828 */
+int
+fd_vote_state_v3_get_and_update_authorized_voter( fd_vote_state_v3_t * self,
+                                                  ulong                current_epoch,
+                                                  fd_pubkey_t **       pubkey /* out */ );
+
+/* authorized_withdrawer_signer and signers are parameters to a closure
+   called verify, which is passed into the associated Agave method.
+   https://github.com/anza-xyz/agave/blob/v4.0.0-alpha.0/programs/vote/src/vote_state/handler.rs#L276 */
+int
+fd_vote_state_v3_set_new_authorized_voter( fd_exec_instr_ctx_t * ctx,
+                                           fd_vote_state_v3_t *  self,
+                                           fd_pubkey_t const *   authorized_pubkey,
+                                           ulong                 current_epoch,
+                                           ulong                 target_epoch,
+                                           uchar const *         bls_pubkey,
+                                           int                   authorized_withdrawer_signer,
+                                           fd_pubkey_t const *   signers[ FD_INSTR_SIGNERS_MAX ],
+                                           ulong                 signers_cnt );
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_flamenco_runtime_program_vote_fd_vote_state_v3_h */
+

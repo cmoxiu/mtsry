@@ -1,0 +1,35 @@
+#include "fd_sysvar.h"
+#include "../fd_system_ids.h"
+#include "../fd_runtime.h"
+#include "../fd_accdb_svm.h"
+#include "fd_sysvar_rent.h"
+
+/* https://github.com/anza-xyz/agave/blob/v3.1/runtime/src/bank.rs#L2025 */
+
+void
+fd_sysvar_account_update( fd_bank_t *         bank,
+                          fd_accdb_t *        accdb,
+                          fd_capture_ctx_t *  capture_ctx,
+                          fd_pubkey_t const * address,
+                          void const *        data,
+                          ulong               sz ) {
+  /* Newly created sysvar accounts get at least 1 lamport and
+     capitalization increases by that amount.  In Agave,
+     adjust_sysvar_balance_for_rent() does max(rent_exempt_min,
+     current_lamports), which in this case would yield 1 instead of 0. */
+  ulong min_bal = fd_ulong_max( fd_rent_exempt_minimum_balance( &bank->f.rent, sz ), FD_SYSVAR_RENT_UNADJUSTED_INITIAL_BALANCE );
+  fd_accdb_svm_write( bank, accdb, capture_ctx, address, &fd_sysvar_owner_id, data, sz, min_bal, 0, 0 );
+}
+
+int
+fd_sysvar_instr_acct_check( fd_exec_instr_ctx_t const * ctx,
+                            ulong                       idx,
+                            fd_pubkey_t const *         addr_want ) {
+  if( FD_UNLIKELY( idx>=ctx->instr->acct_cnt ) ) return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+
+  ushort idx_in_txn = ctx->instr->accounts[ idx ].index_in_transaction;
+  uchar const * addr_have = ctx->txn_out->accounts.keys[ idx_in_txn ].uc;
+  if( FD_UNLIKELY( memcmp( addr_have, addr_want, 32UL ) ) ) return FD_EXECUTOR_INSTR_ERR_INVALID_ARG;
+
+  return FD_EXECUTOR_INSTR_SUCCESS;
+}

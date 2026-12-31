@@ -1,0 +1,315 @@
+#ifndef HEADER_fd_src_flamenco_stakes_fd_vote_stakes_h
+#define HEADER_fd_src_flamenco_stakes_fd_vote_stakes_h
+
+#include "../../util/fd_util_base.h"
+#include "../fd_flamenco_base.h"
+#include "../accdb/fd_accdb_base.h"
+#include "../runtime/program/vote/fd_vote_codec.h"
+
+#define FD_VOTE_STAKES_FD                   (123454)
+#define FD_VOTE_STAKES_ALIGN                (128UL)
+#define FD_VOTE_STAKES_ALPENGLOW_RANK_NULL  USHORT_MAX
+
+/* fd_vote_stakes is the Firedancer equivalent of the Agave epoch stakes
+   data structure.  It is a fork aware data structure that maintains the
+   vote account state that is used for VM syscall calculations during
+   execution.
+
+   The underlying data structure is a tiered set of caches:
+   - t-2..t-5: these are caches used for the vote account states at
+     the end of the t-2 through t-5 epochs assuming you are currently
+     in the t epoch.  These caches are shared across all forks.
+   - t-1: computed at the most recent epoch boundary.  These sets are
+     ref-counted and fork specific, up to max_live_slots of them;
+     cache_cnt are kept in memory and the rest spill to disk.
+   - state: each bank has its own view of which t-2 vote accounts are
+     still valid, stored as a bitset.
+
+   fd_vote_stakes also handles the creation of new vote stakes caches.
+   The creation of new vote stakes caches happens at the epoch boundary
+   and follows the rules defined in the validator_admission_ticket
+   feature where every vote account must be in the top 2000 by stake.
+   Under the hood, this is managed by a stake-sorted heap that is shared
+   across all forks.
+
+   NOTE:
+   This system assumes that multiple forks can cross an epoch boundary
+   but only one epoch boundary can be crossed at a time.  This means
+   that there can be multiple t-1 forks after an epoch boundary, but
+   only one will be active when the first fork crosses into an epoch
+   boundary.  Similarly, this means that live forks address 5 epoch
+   sets during an epoch boundary crossing and 4 most of the time:
+   crossing into t+1 evicts the t-6 set, which no live fork addresses. */
+
+struct fd_vote_stakes;
+typedef struct fd_vote_stakes fd_vote_stakes_t;
+
+/* fd_vote_stakes_ele_t is a copy of one vote account in a vote stakes
+   set. */
+
+struct fd_vote_stakes_ele {
+  fd_pubkey_t             pubkey;
+  fd_pubkey_t             node_account;
+  ulong                   stake;
+  ushort                  commission;                   /* inflation rewards, basis points */
+  ushort                  block_revenue_commission_bps; /* SIMD-0123 */
+  ulong                   pending_delegator_rewards;    /* SIMD-0123 */
+  fd_pubkey_t             inflation_collector;          /* SIMD-0232 */
+  fd_pubkey_t             block_collector;              /* SIMD-0232 */
+  ushort                  rank;
+  uchar                   bls_key[ FD_BLS_PUBKEY_COMPRESSED_SZ ];
+  uchar                   bls_key_uncompressed[ FD_BLS_PUBKEY_UNCOMPRESSED_SZ ];
+  fd_validator_location_t location;
+
+  /* The fork's validity, only set for t-2 (zero otherwise). */
+  uchar                   is_valid;
+};
+typedef struct fd_vote_stakes_ele fd_vote_stakes_ele_t;
+
+FD_PROTOTYPES_BEGIN
+
+ulong
+fd_vote_stakes_align( void );
+
+ulong
+fd_vote_stakes_footprint( ulong max_live_slots,
+                          ulong cache_cnt );
+
+void *
+fd_vote_stakes_new( void * mem,
+                    int    disk_fd,
+                    ulong  max_live_slots,
+                    ulong  cache_cnt,
+                    ulong  seed );
+
+fd_vote_stakes_t *
+fd_vote_stakes_join( void * mem,
+                     int    disk_fd );
+
+/* fd_vote_stakes_fork_epoch returns the epoch of the fork. */
+
+ulong
+fd_vote_stakes_fork_epoch( fd_vote_stakes_t const * vote_stakes,
+                           ushort                   fork_id );
+
+/* fd_vote_stakes_init initializes the vote stakes data structure for a
+   given epoch and returns the root fork's id, in [0,max_live_slots). */
+
+ushort
+fd_vote_stakes_init( fd_vote_stakes_t * vote_stakes,
+                     ulong              epoch );
+
+/* fd_vote_stakes_reset resets the vote stakes data structure. */
+
+void
+fd_vote_stakes_reset( fd_vote_stakes_t * vote_stakes );
+
+/* fd_vote_stakes_snap_insert_t_1 inserts a new vote account into the
+   t-1 set.  This skips over any vote account validation and should
+   only be used when loading in vote accounts from a snapshot. */
+
+void
+fd_vote_stakes_snap_insert_t_1( fd_vote_stakes_t *              vote_stakes,
+                                ushort                          fork_id,
+                                fd_pubkey_t const *             pubkey,
+                                fd_pubkey_t const *             node_account,
+                                ulong                           stake,
+                                ushort                          commission,
+                                uchar const                     bls_key[ static FD_BLS_PUBKEY_COMPRESSED_SZ ],
+                                ushort                          block_revenue_commission_bps,
+                                ulong                           pending_delegator_rewards,
+                                fd_pubkey_t const *             inflation_collector_opt,
+                                fd_pubkey_t const *             block_collector_opt,
+                                fd_validator_location_t const * location );
+
+/* fd_vote_stakes_snap_insert_t_2 inserts a new vote account into the
+   t-2 set.  This skips over any vote account validation and should
+   only be used when loading in vote accounts from a snapshot. */
+
+void
+fd_vote_stakes_snap_insert_t_2( fd_vote_stakes_t *              vote_stakes,
+                                ushort                          fork_id,
+                                fd_pubkey_t const *             pubkey,
+                                fd_pubkey_t const *             node_account,
+                                ulong                           stake,
+                                ushort                          commission,
+                                uchar const                     bls_key[ static FD_BLS_PUBKEY_COMPRESSED_SZ ],
+                                ushort                          block_revenue_commission_bps,
+                                ulong                           pending_delegator_rewards,
+                                fd_pubkey_t const *             inflation_collector_opt,
+                                fd_pubkey_t const *             block_collector_opt,
+                                fd_validator_location_t const * location );
+
+/* fd_vote_stakes_snap_insert_t_n inserts a new vote account into the
+   t-n set, n in 3..5, and marks that set resident.  This skips over
+   any vote account validation and should only be used when loading in
+   vote accounts from a snapshot. */
+
+void
+fd_vote_stakes_snap_insert_t_n( fd_vote_stakes_t *              vote_stakes,
+                                ushort                          fork_id,
+                                ulong                           n,
+                                fd_pubkey_t const *             pubkey,
+                                fd_pubkey_t const *             node_account,
+                                ulong                           stake,
+                                ushort                          commission,
+                                uchar const                     bls_key[ static FD_BLS_PUBKEY_COMPRESSED_SZ ],
+                                ushort                          block_revenue_commission_bps,
+                                ulong                           pending_delegator_rewards,
+                                fd_pubkey_t const *             inflation_collector_opt,
+                                fd_pubkey_t const *             block_collector_opt,
+                                fd_validator_location_t const * location );
+
+/* fd_vote_stakes_insert inserts a new vote account into the t-1 set.
+   This can be called repeatedly after a boundary-crossing
+   fd_vote_stakes_new_fork.  An account will only be inserted if it
+   matches the semantics of the validator_admission_ticket feature.
+   The top 2000 vote accounts by stake are inserted into the t-1 set. */
+
+void
+fd_vote_stakes_insert( fd_vote_stakes_t *              vote_stakes,
+                       ushort                          fork_id,
+                       fd_pubkey_t const *             pubkey,
+                       fd_pubkey_t const *             node_account,
+                       ulong                           stake,
+                       ushort                          commission,
+                       uchar const                     bls_key[ static FD_BLS_PUBKEY_COMPRESSED_SZ ],
+                       ushort                          block_revenue_commission_bps,
+                       ulong                           pending_delegator_rewards,
+                       fd_pubkey_t const *             inflation_collector_opt,
+                       fd_pubkey_t const *             block_collector_opt,
+                       fd_validator_location_t const * location );
+
+/* fd_vote_stakes_finalize assigns Alpenglow ranks to the set that
+   iter_kind addresses for fork_id.  Accounts with invalid or infinity
+   BLS keys or duplicate BLS/identity keys retain
+   FD_VOTE_STAKES_ALPENGLOW_RANK_NULL but remain in the set.  This is a
+   no-op if the set is not resident. */
+
+void
+fd_vote_stakes_finalize( fd_vote_stakes_t * vote_stakes,
+                         ushort             fork_id,
+                         int                iter_kind );
+
+/* fd_vote_stakes_purge_fork removes a t-1 set.  This should be called
+   when the banks are evicting a bank or during root advancement. */
+
+void
+fd_vote_stakes_purge_fork( fd_vote_stakes_t * vote_stakes,
+                           ushort             fork_id );
+
+/* fd_vote_stakes_new_fork creates a child of the given parent fork.
+   Within an epoch, the child shares the parent's t-1 set and receives a
+   copy of its t-2 validity.  At an epoch boundary, it rotates t-1 into
+   t-2 and acquires a fresh t-1 set and t-2 validity. */
+
+ushort
+fd_vote_stakes_new_fork( fd_vote_stakes_t * vote_stakes,
+                         ushort             parent_fork_id,
+                         ulong              epoch );
+
+/* fd_vote_stakes_update_state sets whether a t-2 vote account is valid
+   for a given fork id.  It is a no-op if the pubkey corresponds to an
+   account not in the t-2 set. */
+
+void
+fd_vote_stakes_update_state( fd_vote_stakes_t *  vote_stakes,
+                             ushort              fork_id,
+                             fd_pubkey_t const * pubkey,
+                             int                 is_valid );
+
+void
+fd_vote_stakes_refresh( fd_vote_stakes_t * vote_stakes,
+                        ushort             fork_id,
+                        fd_accdb_t *        accdb,
+                        fd_accdb_fork_id_t  accdb_fork_id );
+
+/* fd_vote_stakes_query_t_{1,2,3} look up pubkey in the fork's t-1,
+   t-2 or t-3 set and, if ele_out_opt is non-NULL, copy the entry to
+   it.  Returns 1 if the account is in the set, 0 otherwise. */
+
+int
+fd_vote_stakes_query_t_1( fd_vote_stakes_t *     vote_stakes,
+                          ushort                 fork_id,
+                          fd_pubkey_t const *    pubkey,
+                          fd_vote_stakes_ele_t * ele_out_opt );
+
+int
+fd_vote_stakes_query_t_2( fd_vote_stakes_t const * vote_stakes,
+                          ushort                   fork_id,
+                          fd_pubkey_t const *      pubkey,
+                          fd_vote_stakes_ele_t *   ele_out_opt );
+
+int
+fd_vote_stakes_query_t_3( fd_vote_stakes_t const * vote_stakes,
+                          ushort                   fork_id,
+                          fd_pubkey_t const *      pubkey,
+                          fd_vote_stakes_ele_t *   ele_out_opt );
+
+/* fd_vote_stakes_cnt_t_{1,2} returns the number of vote accounts in the
+   t-1 and t-2 sets respectively. */
+
+ulong
+fd_vote_stakes_cnt_t_1( fd_vote_stakes_t * vote_stakes,
+                        ushort             fork_id );
+
+ulong
+fd_vote_stakes_cnt_t_2( fd_vote_stakes_t const * vote_stakes,
+                        ushort                   fork_id );
+
+/* fd_vote_stakes_total_stake returns the total stake of the epoch
+   stakes set for epoch.
+   epoch must be one of the t-2 through t-5 sets; returns 0 if that
+   epoch's set is not resident. */
+
+ulong
+fd_vote_stakes_total_stake( fd_vote_stakes_t const * vote_stakes,
+                            ulong                    epoch );
+
+/* The iterator will NOT skip over invalid vote accounts
+   intentionally.  The reason being is that invalid vote accounts are
+   still considered for stake and leader calculations: the caller is
+   expected to handle the state of each account correctly. */
+
+#define FD_VOTE_STAKES_ITER_FOOTPRINT     (16UL)
+#define FD_VOTE_STAKES_ITER_ALIGN         (8UL)
+#define FD_VOTE_STAKES_ITER_T_1           (1)
+#define FD_VOTE_STAKES_ITER_T_2           (2)
+#define FD_VOTE_STAKES_ITER_T_3           (3)
+#define FD_VOTE_STAKES_ITER_T_4           (4)
+#define FD_VOTE_STAKES_ITER_T_5           (5)
+
+struct vacc_map_iter;
+typedef struct vacc_map_iter fd_vote_stakes_iter_t;
+
+/* The iterator walks the fork's set selected by iter_kind.  The vote
+   state fields of the element are only set for T_2. */
+
+fd_vote_stakes_iter_t *
+fd_vote_stakes_iter_init( fd_vote_stakes_t * vote_stakes,
+                          ushort             fork_id,
+                          int                iter_kind,
+                          uchar              iter_mem[ static FD_VOTE_STAKES_ITER_FOOTPRINT ] );
+
+int
+fd_vote_stakes_iter_done( fd_vote_stakes_t *      vote_stakes,
+                          ushort                  fork_id,
+                          int                     iter_kind,
+                          fd_vote_stakes_iter_t * iter );
+
+void
+fd_vote_stakes_iter_next( fd_vote_stakes_t *      vote_stakes,
+                          ushort                  fork_id,
+                          int                     iter_kind,
+                          fd_vote_stakes_iter_t * iter );
+
+void
+fd_vote_stakes_iter_ele( fd_vote_stakes_t *      vote_stakes,
+                         ushort                  fork_id,
+                         int                     iter_kind,
+                         fd_vote_stakes_iter_t * iter,
+                         fd_vote_stakes_ele_t *  ele_out );
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_flamenco_stakes_fd_vote_stakes_h */

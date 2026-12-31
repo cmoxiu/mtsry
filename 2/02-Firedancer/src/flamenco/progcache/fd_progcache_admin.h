@@ -1,0 +1,63 @@
+#ifndef HEADER_fd_src_flamenco_progcache_fd_progcache_admin_h
+#define HEADER_fd_src_flamenco_progcache_fd_progcache_admin_h
+
+#include "fd_progcache.h"
+
+union fd_features;
+typedef union fd_features fd_features_t;
+
+struct fd_progcache_admin_metrics {
+  ulong root_cnt;
+};
+
+typedef struct fd_progcache_admin_metrics fd_progcache_admin_metrics_t;
+
+extern FD_TL fd_progcache_admin_metrics_t fd_progcache_admin_metrics_g;
+
+FD_PROTOTYPES_BEGIN
+
+/* Transaction-level operations ***************************************/
+
+/* fd_progcache_attach_child creates a new program cache fork node
+   off some parent.
+
+   It is assumed that less than txn_max non-root transactions exist when
+   this is called. */
+
+fd_progcache_fork_id_t
+fd_progcache_attach_child( fd_progcache_join_t *  cache,
+                           fd_progcache_fork_id_t parent_fork_id );
+
+/* fd_progcache_advance_root advances the fork graph root to the
+   given xid.
+
+   Assumes that the xid's parent is the fork graph root. */
+
+void
+fd_progcache_advance_root( fd_progcache_join_t *  cache,
+                           fd_progcache_fork_id_t fork_id );
+
+/* fd_progcache_cancel_fork removes a fork graph node and all its descendants. */
+
+void
+fd_progcache_cancel_fork( fd_progcache_join_t *  cache,
+                          fd_progcache_fork_id_t fork_id );
+
+/* fd_progcache_reset removes all cache entries and destroys the txn
+   graph.  Does not support concurrent usage. */
+
+void
+fd_progcache_reset( fd_progcache_join_t * cache );
+
+/* fd_progcache_verify checks the structural integrity of the program
+   cache.  Returns 0 on success, -1 on failure.  Logs warnings
+   describing the first detected issue.  Assumes no concurrent
+   modifications. */
+
+__attribute__((warn_unused_result))
+int
+fd_progcache_verify( fd_progcache_join_t * join );
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_flamenco_progcache_fd_progcache_admin_h */

@@ -1,0 +1,301 @@
+#ifndef HEADER_fd_src_flamenco_runtime_sysvar_fd_sysvar_cache_h
+#define HEADER_fd_src_flamenco_runtime_sysvar_fd_sysvar_cache_h
+
+/* fd_sysvar_cache.h is a read-only cache of sysvar accounts.
+
+   Each block, sysvars are used as follows:
+
+   - Sysvar accounts are written to DB pre-execution (Bank::new)
+   - Replay validates the sysvar accounts (fd_sysvar_cache_validate)
+   - Parallel transaction execution (reads from sysvar cache)
+   - Sysvar accounts are written to DB post-execution (Bank::freeze)
+
+   In other words, sysvars backed by stored accounts are updated before
+   and after transaction execution.  During transaction execution, they
+   are constant.  Each executor (fd_runtime_t) keeps a local copy of
+   these sysvars for the bank it is executing (in serialized form).
+
+   During the slot boundary (outside of transaction execution), sysvars
+   should be accessed using the accounts directly. */
+
+#include "fd_sysvar_base.h"
+#include "../../accdb/fd_accdb.h"
+
+#define FD_SYSVAR_CACHE_ENTRY_CNT 8
+
+/* fd_sysvar_cache_t is the header of a sysvar_cache object.
+   A sysvar_cache object is position-independent and backed entirely by
+   a single memory region.  Each sysvar is stored in serialized/raw form
+   only.  fd_sysvar_desc_t records the size and validity of each entry.
+
+   It is safe to relocate a sysvar_cache object, or map it from multiple
+   processes with different address spaces, or clone it via a shallow
+   memcpy. */
+
+struct fd_sysvar_desc {
+  uint flags;
+  uint data_sz;
+};
+
+typedef struct fd_sysvar_desc fd_sysvar_desc_t;
+
+#define FD_SYSVAR_FLAG_VALID (0x1u)
+
+struct fd_sysvar_cache {
+  ulong magic; /* ==FD_SYSVAR_CACHE_MAGIC */
+
+  fd_sysvar_desc_t desc[ FD_SYSVAR_CACHE_ENTRY_CNT ];
+
+  uchar bin_clock             [ FD_SYSVAR_CLOCK_BINCODE_SZ             ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_epoch_rewards     [ FD_SYSVAR_EPOCH_REWARDS_BINCODE_SZ     ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_epoch_schedule    [ FD_SYSVAR_EPOCH_SCHEDULE_BINCODE_SZ    ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_last_restart_slot [ FD_SYSVAR_LAST_RESTART_SLOT_BINCODE_SZ ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_recent_hashes     [ FD_SYSVAR_RECENT_HASHES_BINCODE_SZ     ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_rent              [ FD_SYSVAR_RENT_BINCODE_SZ              ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_slot_hashes       [ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ       ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+  uchar bin_stake_history     [ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ     ] __attribute__((aligned(FD_SYSVAR_ALIGN_MAX)));
+
+  /* Note that three sysvars are (deliberately) missing:
+     - The 'fees' sysvar is deprecated.
+     - The 'instructions' sysvar is a virtual account, not a stored
+       account.  It is never written to a database, therefore it does
+       not make sense to cache it.
+     - The 'slot history' sysvar is large and not readable by programs.
+       Its users read it from the account database directly. */
+};
+
+typedef struct fd_sysvar_cache fd_sysvar_cache_t;
+
+#define FD_SYSVAR_clock_IDX               0
+#define FD_SYSVAR_epoch_rewards_IDX       1
+#define FD_SYSVAR_epoch_schedule_IDX      2
+#define FD_SYSVAR_last_restart_slot_IDX   3
+#define FD_SYSVAR_recent_hashes_IDX       4
+#define FD_SYSVAR_rent_IDX                5
+#define FD_SYSVAR_slot_hashes_IDX         6
+#define FD_SYSVAR_stake_history_IDX       7
+
+FD_PROTOTYPES_BEGIN
+
+/* Constructor API */
+
+/* fd_sysvar_cache_new formats a memory region of size
+   sizeof(fd_sysvar_cache_t) and alignment alignof(fd_sysvar_cache_t)
+   for use as a sysvar_cache object. */
+
+void *
+fd_sysvar_cache_new( void * mem );
+
+/* fd_sysvar_cache_join joins the caller to a sysvar_cache object as
+   writable mode.  fd_sysvar_cache_join_const is the read-only version. */
+
+fd_sysvar_cache_t *
+fd_sysvar_cache_join( void * mem );
+
+fd_sysvar_cache_t const *
+fd_sysvar_cache_join_const( void const * mem );
+
+/* fd_sysvar_cache_leave undoes a join to a sysvar_cache object. */
+
+void *
+fd_sysvar_cache_leave( fd_sysvar_cache_t * sysvar_cache );
+
+void const *
+fd_sysvar_cache_leave_const( fd_sysvar_cache_t const * sysvar_cache );
+
+/* fd_sysvar_cache_delete releases the sysvar cache object's backing
+   memory region back to the caller. */
+
+void *
+fd_sysvar_cache_delete( void * mem );
+
+/* fd_sysvar_cache_restore rebuilds the sysvar cache from the account
+   database as of fork_id.  Does blocking account database queries.
+   Must not be called while an accdb acquire is open.  Returns 1 on
+   success (missing sysvars fine), or 0 if any present sysvar account
+   fails validation (logs details at DEBUG level). */
+
+int
+fd_sysvar_cache_restore( fd_sysvar_cache_t * cache,
+                         fd_accdb_t *        accdb,
+                         fd_accdb_fork_id_t  fork_id );
+
+/* fd_sysvar_cache_restore_fuzz is a weaker version of the above for use
+   with solfuzz/protosol conformance tooling.  This version works around
+   bugs in that tooling that create invalid sysvars and suppresses
+   missing-sysvar logs. */
+
+void
+fd_sysvar_cache_restore_fuzz( fd_sysvar_cache_t * cache,
+                              fd_accdb_t *        accdb,
+                              fd_accdb_fork_id_t  fork_id );
+
+/* fd_sysvar_cache_validate checks that every present sysvar account
+   of the bank decodes, without keeping a copy.  Same return value as
+   fd_sysvar_cache_restore. */
+
+int
+fd_sysvar_cache_validate( fd_bank_t const * bank,
+                          fd_accdb_t *      accdb );
+
+/* fd_sysvar_cache_restore_one restores a single sysvar cache entry from
+   raw account fields (as opposed to a full fd_acc_t).  If pubkey is not
+   a sysvar or lamports is zero, this is a no-op. */
+
+void
+fd_sysvar_cache_restore_one( fd_sysvar_cache_t * cache,
+                             fd_pubkey_t const * pubkey,
+                             ulong               lamports,
+                             uchar const *       acc_data,
+                             ulong               acc_data_len );
+
+/* Generic accessors for serialized sysvar account data. */
+
+/* fd_sysvar_cache_data_query returns a pointer to raw/serialized sysvar
+   account data.  address points to the address of the sysvar account.
+   *psz is set to the serialized data size (or 0 on failure).
+   The returned pointer is valid until the next API call that takes a
+   non-const pointer to sysvar_cache.  Note there are technically three
+   outcomes (retval is the return value):
+   - retval!=NULL && *psz!=0  sysvar is valid
+   - retval==NULL && *psz==0  no sysvar with this address or sysvar
+                              or sysvar contains invalid data
+   - retval!=NULL && *psz==0  sysvar is valid, but empty (impossible
+                              with current sysvars) */
+
+uchar const *
+fd_sysvar_cache_data_query(
+    fd_sysvar_cache_t const * sysvar_cache,
+    void const *              address, /* 32 bytes */
+    ulong *                   psz
+);
+
+#define FD_SYSVAR_IS_VALID( sysvar_cache, sysvar ) \
+  ( ( FD_VOLATILE_CONST( sysvar_cache->desc[ FD_SYSVAR_##sysvar##_IDX ].flags ) \
+      & ( FD_SYSVAR_FLAG_VALID ) ) \
+    == FD_SYSVAR_FLAG_VALID )
+
+/* Accessors for small POD sysvars.  Most copy on read;
+   fd_sysvar_cache_last_restart_slot_read returns a pointer into the cache.
+
+   fd_sysvar_cache_clock_is_valid returns 1 if the cached sysvar is valid
+   (read and read_nofail are then guaranteed to succeed).
+   Returns 0 otherwise.
+
+   fd_sysvar_cache_clock_read copies sysvar data from cache into out.
+   Returns out on success, or NULL if the sysvar account
+   does not exist or contains data that failed deserialization.
+
+   fd_sysvar_cache_clock_read_nofail returns a copy of the sysvar data.  If
+   the sysvar does not exist or failed to deserialize, aborts the app
+   with FD_LOG_ERR.
+
+   Accessors for the other sysvars in this section are analogous. */
+
+static inline int
+fd_sysvar_cache_clock_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, clock );
+}
+
+fd_sol_sysvar_clock_t *
+fd_sysvar_cache_clock_read(
+    fd_sysvar_cache_t const * sysvar_cache,
+    fd_sol_sysvar_clock_t *   out
+);
+
+/* Macro to improve FD_LOG_ERR line number accuracy */
+
+#define SIMPLE_SYSVAR_READ_NOFAIL( cache, name, typet )                \
+  __extension__({                                                      \
+    typet out;                                                         \
+    if( FD_UNLIKELY( !fd_sysvar_cache_##name##_read( (cache), &out ) ) )\
+      FD_LOG_ERR(( "fd_sysvar_" #name "_read_nofail failed: sysvar not valid" )); \
+    out;                                                               \
+  })
+
+#define fd_sysvar_cache_clock_read_nofail( cache ) \
+  SIMPLE_SYSVAR_READ_NOFAIL( cache, clock, fd_sol_sysvar_clock_t )
+
+static inline int
+fd_sysvar_cache_epoch_rewards_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, epoch_rewards );
+}
+
+fd_sysvar_epoch_rewards_t *
+fd_sysvar_cache_epoch_rewards_read(
+    fd_sysvar_cache_t const *   sysvar_cache,
+    fd_sysvar_epoch_rewards_t * out
+);
+
+static inline int
+fd_sysvar_cache_epoch_schedule_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, epoch_schedule );
+}
+
+fd_epoch_schedule_t *
+fd_sysvar_cache_epoch_schedule_read(
+    fd_sysvar_cache_t const * sysvar_cache,
+    fd_epoch_schedule_t *     out
+);
+
+static inline int
+fd_sysvar_cache_last_restart_slot_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, last_restart_slot );
+}
+
+ulong const *
+fd_sysvar_cache_last_restart_slot_read( fd_sysvar_cache_t const * sysvar_cache );
+
+static inline int
+fd_sysvar_cache_rent_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, rent );
+}
+
+fd_rent_t *
+fd_sysvar_cache_rent_read(
+    fd_sysvar_cache_t const * sysvar_cache,
+    fd_rent_t *               out
+);
+
+#define fd_sysvar_cache_rent_read_nofail( cache ) \
+  SIMPLE_SYSVAR_READ_NOFAIL( cache, rent, fd_rent_t )
+
+/* Accessors for large sysvars. */
+
+static inline int
+fd_sysvar_cache_recent_hashes_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, recent_hashes );
+}
+
+/* fd_sysvar_cache_recent_hashes_is_empty returns 0 if there is at least
+   one valid blockhash queue entry in the 'recent blockhashes' sysvar,
+   1 otherwise (invalid sysvar or empty queue). */
+
+int
+fd_sysvar_cache_recent_hashes_is_empty( fd_sysvar_cache_t const * sysvar_cache );
+
+static inline int
+fd_sysvar_cache_slot_hashes_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, slot_hashes );
+}
+
+static inline int
+fd_sysvar_cache_stake_history_is_valid( fd_sysvar_cache_t const * sysvar_cache ) {
+  return FD_SYSVAR_IS_VALID( sysvar_cache, stake_history );
+}
+
+/* View convenience wrappers.  These combine fd_sysvar_cache_data_query
+   with the corresponding fd_sysvar_*_view function.  Returns view on
+   success or NULL if the sysvar is invalid. */
+
+fd_stake_history_t *
+fd_sysvar_cache_stake_history_view( fd_sysvar_cache_t const * cache,
+                                    fd_stake_history_t *      view );
+
+fd_slot_hashes_t *
+fd_sysvar_cache_slot_hashes_view( fd_sysvar_cache_t const * cache,
+                                  fd_slot_hashes_t *        view );
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_flamenco_runtime_sysvar_fd_sysvar_cache_h */
